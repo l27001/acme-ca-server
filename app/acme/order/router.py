@@ -1,4 +1,5 @@
 import asyncio
+import ipaddress
 import secrets
 from datetime import datetime
 from typing import Annotated, Literal, Optional
@@ -9,20 +10,29 @@ from config import settings
 from fastapi import APIRouter, Depends, Response, status
 from jwcrypto.common import base64url_decode
 from logger import logger
-from pydantic import BaseModel, conlist, constr
+from pydantic import BaseModel, conlist, constr, model_validator
 
 from ..certificate.service import SerialNumberConverter, check_csr
 from ..exceptions import ACMEException
 from ..middleware import RequestData, SignedRequest
 
 
-class NewOrderDomain(BaseModel):
-    type: Literal['dns']  # noqa: A003 (allow shadowing builtin "type")
-    value: constr(pattern=f'^{settings.acme.target_domain_regex.pattern.strip().removeprefix("^").removesuffix("$")}$')  # type: ignore[valid-type]
+class NewOrderIdentifier(BaseModel):
+    type: Literal['dns', 'ip']
+    value: str
+
+    @model_validator(mode='after')
+    def validate_identifier(self) -> 'NewOrderIdentifier':
+        if self.type == 'ip':
+            ipaddress.ip_address(self.value)
+        elif self.type == 'dns':
+            if not settings.acme.target_domain_regex.match(self.value):
+                raise ValueError(f'invalid domain: {self.value}')
+        return self
 
 
 class NewOrderPayload(BaseModel):
-    identifiers: conlist(NewOrderDomain, min_length=1)  # type: ignore[valid-type]
+    identifiers: conlist(NewOrderIdentifier, min_length=1)
     notBefore: Optional[datetime] = None
     notAfter: Optional[datetime] = None
 
@@ -35,7 +45,7 @@ def order_response(
     *,
     status: str,
     expires_at: datetime,
-    domains: list[str],
+    identifiers: list[tuple[str, str]],
     authz_ids: list[str],
     order_id: str,
     error: Optional[ACMEException] = None,
@@ -46,7 +56,7 @@ def order_response(
     return {
         'status': status,
         'expires': expires_at,
-        'identifiers': [{'type': 'dns', 'value': domain} for domain in domains],
+        'identifiers': [{'type': t, 'value': v} for t, v in identifiers],
         'authorizations': [f'{settings.external_url}acme/authorizations/{authz_id}' for authz_id in authz_ids],
         'finalize': f'{settings.external_url}acme/orders/{order_id}/finalize',
         'error': error.value if error else None,
@@ -68,16 +78,19 @@ async def submit_order(response: Response, data: Annotated[RequestData[NewOrderP
             new_nonce=data.new_nonce,
         )
 
-    domains: list[str] = list({identifier.value for identifier in data.payload.identifiers})  # deduplicate domains
+    identifier_map: dict[str, str] = {}
+    for identifier in data.payload.identifiers:
+        identifier_map[identifier.value] = identifier.type
+    identifiers = [(id_type, value) for value, id_type in identifier_map.items()]
 
-    def generate_tokens_sync(domains):
+    def generate_tokens_sync(identifier_values):
         order_id = secrets.token_urlsafe(16)
-        authz_ids = {domain: secrets.token_urlsafe(16) for domain in domains}
-        chal_ids = {domain: secrets.token_urlsafe(16) for domain in domains}
-        chal_tkns = {domain: secrets.token_urlsafe(32) for domain in domains}
+        authz_ids = {value: secrets.token_urlsafe(16) for value in identifier_values}
+        chal_ids = {value: secrets.token_urlsafe(16) for value in identifier_values}
+        chal_tkns = {value: secrets.token_urlsafe(32) for value in identifier_values}
         return order_id, authz_ids, chal_ids, chal_tkns
 
-    order_id, authz_ids, chal_ids, chal_tkns = await asyncio.to_thread(generate_tokens_sync, domains)
+    order_id, authz_ids, chal_ids, chal_tkns = await asyncio.to_thread(generate_tokens_sync, [value for _, value in identifiers])
 
     async with db.transaction() as sql:
         order_status, expires_at = await sql.record(
@@ -86,19 +99,19 @@ async def submit_order(response: Response, data: Annotated[RequestData[NewOrderP
             data.account_id,
         )
         await sql.execmany(
-            """insert into authorizations (id, order_id, domain) values ($1, $2, $3)""",
-            *[(authz_ids[domain], order_id, domain) for domain in domains],
+            """insert into authorizations (id, order_id, domain, identifier_type) values ($1, $2, $3, $4)""",
+            *[(authz_ids[value], order_id, value, id_type) for id_type, value in identifiers],
         )
         await sql.execmany(
             """insert into challenges (id, authz_id, token) values ($1, $2, $3)""",
-            *[(chal_ids[domain], authz_ids[domain], chal_tkns[domain]) for domain in domains],
+            *[(chal_ids[value], authz_ids[value], chal_tkns[value]) for _, value in identifiers],
         )
 
     response.headers['Location'] = f'{settings.external_url}acme/orders/{order_id}'
     return order_response(
         status=order_status,
         expires_at=expires_at,
-        domains=domains,
+        identifiers=identifiers,
         authz_ids=authz_ids.values(),
         order_id=order_id,
     )
@@ -115,7 +128,7 @@ async def view_order(response: Response, order_id: str, data: Annotated[RequestD
         if not record:
             raise ACMEException(status_code=status.HTTP_404_NOT_FOUND, exctype='malformed', detail='Unknown order for current account.', new_nonce=data.new_nonce)
         order_status, expires_at, err = record
-        authzs = [row async for row in sql("""select id, domain from authorizations where order_id = $1""", order_id)]
+        authzs = [row async for row in sql("""select id, domain, identifier_type from authorizations where order_id = $1""", order_id)]
         cert_record = await sql.record("""select serial_number, not_valid_before, not_valid_after from certificates where order_id = $1""", order_id)
     if cert_record:
         cert_sn, not_valid_before, not_valid_after = cert_record
@@ -128,8 +141,8 @@ async def view_order(response: Response, order_id: str, data: Annotated[RequestD
     return order_response(
         status=order_status,
         expires_at=expires_at,
-        domains=[domain for _, domain in authzs],
-        authz_ids=[authz_id for authz_id, _ in authzs],
+        identifiers=[(id_type, domain) for _, domain, id_type in authzs],
+        authz_ids=[authz_id for authz_id, _, _ in authzs],
         order_id=order_id,
         not_valid_before=not_valid_before if cert_record else None,
         not_valid_after=not_valid_after if cert_record else None,
@@ -170,18 +183,18 @@ async def finalize_order(response: Response, order_id: str, data: Annotated[Requ
             await sql.exec("""update orders set status='processing' where id = $1 and status = 'ready'""", order_id)
 
     async with db.transaction(readonly=True) as sql:
-        records = [(authz_id, domain) async for authz_id, domain, *_ in sql("""select id, domain from authorizations where order_id = $1 and status = 'valid'""", order_id)]
-    domains = [domain for authz_id, domain in records]
-    authz_ids = [authz_id for authz_id, domain in records]
+        records = [(authz_id, domain, id_type) async for authz_id, domain, id_type, *_ in sql("""select id, domain, identifier_type from authorizations where order_id = $1 and status = 'valid'""", order_id)]
+    identifiers = [(id_type, domain) for authz_id, domain, id_type in records]
+    authz_ids = [authz_id for authz_id, domain, id_type in records]
 
     csr_bytes = base64url_decode(data.payload.csr)
 
-    csr, csr_pem, subject_domain, san_domains = await check_csr(csr_bytes, ordered_domains=domains, new_nonce=data.new_nonce)
+    csr, csr_pem, subject_value, san_identifiers = await check_csr(csr_bytes, ordered_identifiers=identifiers, new_nonce=data.new_nonce)
 
     err: None | ACMEException
 
     try:
-        signed_cert = await ca_service.sign_csr(csr, subject_domain, san_domains)
+        signed_cert = await ca_service.sign_csr(csr, subject_value, san_identifiers)
         err = None
     except ACMEException as e:
         err = e
@@ -223,7 +236,7 @@ async def finalize_order(response: Response, order_id: str, data: Annotated[Requ
     return order_response(
         status=order_status,
         expires_at=expires_at,
-        domains=domains,
+        identifiers=identifiers,
         authz_ids=authz_ids,
         order_id=order_id,
         not_valid_before=not_valid_before,

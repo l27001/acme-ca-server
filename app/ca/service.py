@@ -3,6 +3,7 @@
 # set env var CA_ENABLED=False when providing a custom ca implementation
 
 import asyncio
+import ipaddress
 from datetime import datetime, timezone
 
 import db
@@ -16,18 +17,18 @@ from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 from .model import SignedCertInfo
 
 
-async def sign_csr(csr: x509.CertificateSigningRequest, subject_domain: str, san_domains: list[str]) -> SignedCertInfo:
+async def sign_csr(csr: x509.CertificateSigningRequest, subject_value: str, san_identifiers: list[tuple[str, str]]) -> SignedCertInfo:
     """
     csr: the parsed csr object
-    subject_domain: the main requested domain name
-    san_domains: the alternative (additional) requested domain names
+    subject_value: the main requested domain name or IP address
+    san_identifiers: list of (type, value) for SAN entries
     """
     if not settings.ca.enabled:
         raise Exception('internal ca is not enabled (env var CA_ENABLED)! Please provide a custom ca implementation')  # pylint: disable=broad-exception-raised
 
     ca_cert, ca_key = await load_active_ca()
 
-    cert, cert_chain_pem = await asyncio.to_thread(generate_cert_sync, ca_key=ca_key, ca_cert=ca_cert, csr=csr, subject_domain=subject_domain, san_domains=san_domains)
+    cert, cert_chain_pem = await asyncio.to_thread(generate_cert_sync, ca_key=ca_key, ca_cert=ca_cert, csr=csr, subject_value=subject_value, san_identifiers=san_identifiers)
 
     return SignedCertInfo(cert=cert, cert_chain_pem=cert_chain_pem)
 
@@ -55,12 +56,12 @@ def load_ca_sync(*, cert_pem, key_pem_enc):
     return ca_cert, ca_key
 
 
-def generate_cert_sync(*, ca_key: PrivateKeyTypes, ca_cert: x509.Certificate, csr: x509.CertificateSigningRequest, subject_domain: str, san_domains: list[str]):
+def generate_cert_sync(*, ca_key: PrivateKeyTypes, ca_cert: x509.Certificate, csr: x509.CertificateSigningRequest, subject_value: str, san_identifiers: list[tuple[str, str]]):
     ca_id = SerialNumberConverter.int2hex(ca_cert.serial_number)
 
     cert_builder = x509.CertificateBuilder(
         issuer_name=ca_cert.subject,
-        subject_name=x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, subject_domain)]),
+        subject_name=x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, subject_value)]),
         serial_number=x509.random_serial_number(),
         not_valid_before=datetime.now(timezone.utc),
         not_valid_after=datetime.now(timezone.utc) + settings.ca.cert_lifetime,
@@ -86,8 +87,14 @@ def generate_cert_sync(*, ca_key: PrivateKeyTypes, ca_cert: x509.Certificate, cs
             ),
             critical=False,
         )
+    general_names: list[x509.GeneralName] = []
+    for id_type, id_value in san_identifiers:
+        if id_type == 'dns':
+            general_names.append(x509.DNSName(id_value))
+        elif id_type == 'ip':
+            general_names.append(x509.IPAddress(ipaddress.ip_address(id_value)))
     cert_builder = (
-        cert_builder.add_extension(x509.SubjectAlternativeName(general_names=[x509.DNSName(domain) for domain in san_domains]), critical=False)
+        cert_builder.add_extension(x509.SubjectAlternativeName(general_names=general_names), critical=False)
         .add_extension(
             x509.KeyUsage(
                 digital_signature=True,
